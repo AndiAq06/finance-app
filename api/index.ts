@@ -81,14 +81,16 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
       `💡 *PANDUAN CHAT BOT FINORA*\n\n` +
       `Anda bisa mencatat transaksi dengan mengetik pesan santai:\n\n` +
       `1️⃣ *Pengeluaran:*\n` +
+      `• _"pengeluaran makan siang bri makanan 30.000"_\n` +
       `• _"makanan 30.000"_\n` +
-      `• _"membeli makanan 30rb"_\n` +
-      `• _"beli bensin 50rb bca"_\n` +
-      `• _"kopi kenangan 25k gopay"_\n\n` +
+      `• _"beli bensin 50rb bca"_\n\n` +
       `2️⃣ *Pemasukan:*\n` +
-      `• _"gaji 8jt masuk mandiri"_\n` +
-      `• _"dapat transfer 150rb"_\n\n` +
-      `3️⃣ *Cek Saldo:*\n` +
+      `• _"pemasukan gaji bri 5.000.000"_\n` +
+      `• _"dapat bonus mandiri 500rb"_\n\n` +
+      `3️⃣ *Transfer Antar Rekening:*\n` +
+      `• _"transfer bri ke bca 500.000"_\n` +
+      `• _"tf bca ke gopay 100rb"_\n\n` +
+      `4️⃣ *Cek Saldo:*\n` +
       `• Ketik _"saldo"_`;
 
     return { status: 'success', reply };
@@ -132,9 +134,12 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     return { status: 'unrecognized', reply };
   }
 
-  // 2. Tentukan Tipe & Arus (Income vs Expense)
+  // 2. Tentukan Tipe (Transfer vs Income vs Expense)
   const incomeKeywords = ['pemasukan', 'pemasukkan', 'masuk', 'gaji', 'terima', 'dapat', 'bonus', 'transfer masuk', 'cair'];
   const isIncome = incomeKeywords.some((kw) => lower.includes(kw));
+  const isTransfer =
+    !isIncome &&
+    (/\b(transfer|tf|pindah|kirim)\b/i.test(lower) || /\b[a-z0-9]+\s+ke\s+[a-z0-9]+\b/i.test(lower));
   const type = isIncome ? 'income' : 'expense';
   const flow = isIncome ? 'in' : 'out';
 
@@ -149,31 +154,120 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
       reply: '⚠️ Anda belum memiliki rekening aktif di Finora. Silakan buat rekening terlebih dahulu di website.',
     };
   }
-  let selectedAccount = accRes.rows[0];
-  let matchedAccountToken = '';
+
+  // Helper: temukan semua akun yang disebut dalam pesan sesuai urutan kemunculan
+  const genericBankWords = new Set(['bank', 'rekening', 'dompet', 'akun', 'tabungan', 'kartu']);
+  const mentionedAccounts: Array<{ acc: any; token: string; pos: number }> = [];
   for (const acc of accRes.rows) {
     const accName = String(acc.name || '').toLowerCase().trim();
-    if (accName && new RegExp(`\\b${accName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower)) {
-      selectedAccount = acc;
-      matchedAccountToken = accName;
-      break;
+    if (accName) {
+      const mFull = lower.match(new RegExp(`\\b${accName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'));
+      if (mFull && mFull.index !== undefined) {
+        mentionedAccounts.push({ acc, token: accName, pos: mFull.index });
+        continue;
+      }
     }
-  }
-  if (!matchedAccountToken) {
-    const genericBankWords = new Set(['bank', 'rekening', 'dompet', 'akun', 'tabungan', 'kartu']);
-    for (const acc of accRes.rows) {
-      const tokens = String(acc.name || '')
-        .toLowerCase()
-        .split(/[\s\-_/]+/)
-        .filter((t) => t.length >= 2 && !genericBankWords.has(t));
-      const hit = tokens.find((t) => new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
-      if (hit) {
-        selectedAccount = acc;
-        matchedAccountToken = hit;
+    const tokens = String(acc.name || '')
+      .toLowerCase()
+      .split(/[\s\-_/]+/)
+      .filter((t) => t.length >= 2 && !genericBankWords.has(t));
+    for (const t of tokens) {
+      const mTok = lower.match(new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'));
+      if (mTok && mTok.index !== undefined) {
+        mentionedAccounts.push({ acc, token: t, pos: mTok.index });
         break;
       }
     }
   }
+  mentionedAccounts.sort((a, b) => a.pos - b.pos);
+
+  // Jika Transfer antar rekening
+  if (isTransfer) {
+    const uniqueAccs: Array<{ acc: any; token: string }> = [];
+    for (const item of mentionedAccounts) {
+      if (!uniqueAccs.some((u) => Number(u.acc.id) === Number(item.acc.id))) {
+        uniqueAccs.push(item);
+      }
+    }
+
+    if (uniqueAccs.length < 2) {
+      return {
+        status: 'error',
+        reply:
+          `⚠️ Untuk transfer, sebutkan *rekening asal* dan *rekening tujuan* yang berbeda.\n\n` +
+          `Contoh:\n` +
+          `👉 _"transfer bri ke bca 500.000"_\n` +
+          `👉 _"tf bca ke gopay 100rb"_`,
+      };
+    }
+
+    const fromAcc = uniqueAccs[0].acc;
+    const toAcc = uniqueAccs[1].acc;
+
+    const prefRes = await query('SELECT timezone FROM preferences WHERE user_id = $1', [userId]);
+    const tz = prefRes.rows[0]?.timezone || 'Asia/Makassar';
+    let todayDate = new Date().toISOString().slice(0, 10);
+    try {
+      todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
+    } catch {
+      // fallback ISO UTC
+    }
+
+    const fromTx = await query(
+      `INSERT INTO transactions (user_id, account_id, category_id, type, flow, date, amount, description, notes, created_at, updated_at)
+       VALUES ($1, $2, NULL, 'transfer', 'out', $3, $4, $5, $6, NOW(), NOW()) RETURNING id`,
+      [userId, fromAcc.id, todayDate, amount.toFixed(2), `Transfer ke ${toAcc.name}`, 'Dicatat otomatis via WhatsApp Chat']
+    );
+    const toTx = await query(
+      `INSERT INTO transactions (user_id, account_id, category_id, type, flow, date, amount, description, notes, created_at, updated_at)
+       VALUES ($1, $2, NULL, 'transfer', 'in', $3, $4, $5, $6, NOW(), NOW()) RETURNING id`,
+      [userId, toAcc.id, todayDate, amount.toFixed(2), `Transfer dari ${fromAcc.name}`, 'Dicatat otomatis via WhatsApp Chat']
+    );
+    await query(
+      `INSERT INTO transfers (user_id, from_account_id, to_account_id, from_transaction_id, to_transaction_id, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+      [userId, fromAcc.id, toAcc.id, fromTx.rows[0].id, toTx.rows[0].id]
+    );
+
+    try {
+      await query(
+        `INSERT INTO notifications (user_id, type, title, message, link, severity, created_at, updated_at)
+         VALUES ($1, 'whatsapp_tx', $2, $3, '/transactions', 'info', NOW(), NOW())`,
+        [
+          userId,
+          '🔄 Transfer WhatsApp',
+          `Transfer ${formatRupiahText(amount)} dari ${fromAcc.name} ke ${toAcc.name} dicatat via WhatsApp.`,
+        ]
+      );
+    } catch {
+      // Abaikan jika tabel notifications berbeda
+    }
+
+    const reply =
+      `✅ *Transfer Berhasil Dicatat!*\n\n` +
+      `🔄 *Nominal:* ${formatRupiahText(amount)}\n` +
+      `📤 *Dari Rekening:* ${fromAcc.name}\n` +
+      `📥 *Ke Rekening:* ${toAcc.name}\n` +
+      `📅 *Tanggal:* ${todayDate}\n\n` +
+      `_Saldo kedua rekening sudah otomatis diperbarui._`;
+
+    return {
+      status: 'success',
+      reply,
+      transaction: {
+        id: Number(fromTx.rows[0].id),
+        type: 'transfer',
+        amount: amount.toFixed(2),
+        description: `Transfer dari ${fromAcc.name} ke ${toAcc.name}`,
+        account: fromAcc.name,
+        to_account: toAcc.name,
+        date: todayDate,
+      },
+    };
+  }
+
+  const selectedAccount = mentionedAccounts.length > 0 ? mentionedAccounts[0].acc : accRes.rows[0];
+  const matchedAccountToken = mentionedAccounts.length > 0 ? mentionedAccounts[0].token : '';
 
   // 4. Cocokkan Kategori
   const catRes = await query(
