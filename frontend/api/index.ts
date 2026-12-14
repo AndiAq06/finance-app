@@ -116,6 +116,9 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     } else {
       const cleanDigits = numStr.replace(/[^0-9]/g, '');
       amount = Number(cleanDigits);
+      if (!/rp/i.test(matchedNominalString) && amount < 500) {
+        amount = 0;
+      }
     }
   }
 
@@ -123,19 +126,19 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     const reply =
       `⚠️ Nominal uang tidak terdeteksi dalam pesan Anda.\n\n` +
       `Contoh format penulisan:\n` +
+      `👉 _"pengeluaran makan siang bri makanan 30.000"_\n` +
       `👉 _"makanan 30.000"_\n` +
-      `👉 _"membeli makanan 30rb"_\n` +
       `👉 _"beli bensin 50rb bca"_`;
     return { status: 'unrecognized', reply };
   }
 
   // 2. Tentukan Tipe & Arus (Income vs Expense)
-  const incomeKeywords = ['pemasukan', 'masuk', 'gaji', 'terima', 'dapat', 'bonus', 'transfer masuk', 'cair'];
+  const incomeKeywords = ['pemasukan', 'pemasukkan', 'masuk', 'gaji', 'terima', 'dapat', 'bonus', 'transfer masuk', 'cair'];
   const isIncome = incomeKeywords.some((kw) => lower.includes(kw));
   const type = isIncome ? 'income' : 'expense';
   const flow = isIncome ? 'in' : 'out';
 
-  // 3. Cocokkan Akun / Rekening
+  // 3. Cocokkan Akun / Rekening (full name atau kata kunci seperti bri, bca, mandiri, gopay, dll)
   const accRes = await query(
     'SELECT id, name FROM accounts WHERE user_id = $1 AND is_active = true ORDER BY id ASC',
     [userId]
@@ -147,11 +150,28 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     };
   }
   let selectedAccount = accRes.rows[0];
+  let matchedAccountToken = '';
   for (const acc of accRes.rows) {
-    const accName = String(acc.name || '').toLowerCase();
-    if (accName && lower.includes(accName)) {
+    const accName = String(acc.name || '').toLowerCase().trim();
+    if (accName && new RegExp(`\\b${accName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower)) {
       selectedAccount = acc;
+      matchedAccountToken = accName;
       break;
+    }
+  }
+  if (!matchedAccountToken) {
+    const genericBankWords = new Set(['bank', 'rekening', 'dompet', 'akun', 'tabungan', 'kartu']);
+    for (const acc of accRes.rows) {
+      const tokens = String(acc.name || '')
+        .toLowerCase()
+        .split(/[\s\-_/]+/)
+        .filter((t) => t.length >= 2 && !genericBankWords.has(t));
+      const hit = tokens.find((t) => new RegExp(`\\b${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
+      if (hit) {
+        selectedAccount = acc;
+        matchedAccountToken = hit;
+        break;
+      }
     }
   }
 
@@ -172,41 +192,68 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   };
 
   let selectedCategory: any = null;
+  let matchedCategoryToken = '';
   for (const cat of catRes.rows) {
-    const catLower = String(cat.name || '').toLowerCase();
+    const catLower = String(cat.name || '').toLowerCase().trim();
     if (catLower && lower.includes(catLower)) {
       selectedCategory = cat;
+      matchedCategoryToken = catLower;
       break;
     }
-    for (const [group, words] of Object.entries(categoryKeywords)) {
-      if (catLower.includes(group)) {
-        const matched = words.some((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
-        if (matched) {
-          selectedCategory = cat;
-          break;
+    const catWords = catLower.split(/[\s&/,]+/).filter((w) => w.length >= 4);
+    const directWordHit = catWords.find((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
+    if (directWordHit) {
+      selectedCategory = cat;
+      matchedCategoryToken = directWordHit;
+      break;
+    }
+  }
+  if (!selectedCategory) {
+    for (const cat of catRes.rows) {
+      const catLower = String(cat.name || '').toLowerCase();
+      for (const [group, words] of Object.entries(categoryKeywords)) {
+        if (catLower.includes(group)) {
+          const matchedWord = words.find((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
+          if (matchedWord) {
+            selectedCategory = cat;
+            break;
+          }
         }
       }
+      if (selectedCategory) break;
     }
-    if (selectedCategory) break;
   }
   if (!selectedCategory && catRes.rows.length > 0) {
     selectedCategory = catRes.rows[0];
   }
 
-  // 5. Bersihkan Deskripsi
+  // 5. Bersihkan Deskripsi (sisakan nama barang / keperluan)
   let cleanDesc = raw;
   if (matchedNominalString) {
     cleanDesc = cleanDesc.replace(new RegExp(matchedNominalString.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '');
   }
   const removeWords = [
-    'pengeluaran', 'pemasukan', 'sebesar', 'seharga', 'senilai',
+    'pengeluaran', 'pengeluran', 'pemasukan', 'pemasukkan', 'sebesar', 'seharga', 'senilai',
     'membeli', 'beli', 'bayar', 'buat', 'untuk', 'pake', 'pakai', 'lewat', 'dari', 'ke',
   ];
   if (selectedAccount?.name) {
     removeWords.push(String(selectedAccount.name).toLowerCase());
   }
+  if (matchedAccountToken) {
+    removeWords.push(matchedAccountToken);
+  }
   for (const rw of removeWords) {
     cleanDesc = cleanDesc.replace(new RegExp(`\\b${rw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), '');
+  }
+  // Jika user menuliskan nama kategori eksplisit (mis. "makan siang makanan"), hapus kata kategorinya hanya jika masih ada sisa kata barangnya
+  if (matchedCategoryToken) {
+    const withoutCat = cleanDesc
+      .replace(new RegExp(`\\b${matchedCategoryToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (withoutCat.length > 0) {
+      cleanDesc = withoutCat;
+    }
   }
   cleanDesc = cleanDesc.replace(/\s+/g, ' ').trim();
   if (!cleanDesc) {
