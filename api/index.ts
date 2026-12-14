@@ -97,14 +97,13 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   if (['bantuan', 'help', 'menu', 'panduan'].includes(lower)) {
     const reply =
       `💡 *PANDUAN CHAT BOT FINORA*\n\n` +
-      `Anda bisa mencatat transaksi dengan mengetik pesan santai:\n\n` +
+      `Awali pesan dengan kata *pengeluaran*, *pemasukan*, atau *transfer*:\n\n` +
       `1️⃣ *Pengeluaran:*\n` +
       `• _"pengeluaran makan siang bri makanan 30.000"_\n` +
-      `• _"makanan 30.000"_\n` +
-      `• _"beli bensin 50rb bca"_\n\n` +
+      `• _"pengeluaran bensin bca 50rb"_\n\n` +
       `2️⃣ *Pemasukan:*\n` +
-      `• _"pemasukan gaji bri 5.000.000"_\n` +
-      `• _"dapat bonus mandiri 500rb"_\n\n` +
+      `• _"pemasukan gaji bps bri gaji 5.000.000"_\n` +
+      `• _"pemasukan bonus mandiri 500rb"_\n\n` +
       `3️⃣ *Transfer Antar Rekening:*\n` +
       `• _"transfer bri ke bca 500.000"_\n` +
       `• _"tf bca ke gopay 100rb"_\n\n` +
@@ -113,6 +112,13 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
 
     return { status: 'success', reply };
   }
+
+  // Wajib diawali kata khusus: pengeluaran, pemasukan, atau transfer (tf)
+  const prefixMatch = lower.match(/^(pengeluaran|pengeluran|pemasukan|pemasukkan|transfer|tf)\b/i);
+  if (!prefixMatch) {
+    return { status: 'ignored', reply: '' };
+  }
+  const commandPrefix = prefixMatch[1].toLowerCase();
 
   // 1. Ekstrak Nominal Uang
   let amount = 0;
@@ -147,17 +153,14 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
       `⚠️ Nominal uang tidak terdeteksi dalam pesan Anda.\n\n` +
       `Contoh format penulisan:\n` +
       `👉 _"pengeluaran makan siang bri makanan 30.000"_\n` +
-      `👉 _"makanan 30.000"_\n` +
-      `👉 _"beli bensin 50rb bca"_`;
+      `👉 _"pemasukan gaji bri 5.000.000"_\n` +
+      `👉 _"transfer bri ke bca 500.000"_`;
     return { status: 'unrecognized', reply };
   }
 
-  // 2. Tentukan Tipe (Transfer vs Income vs Expense)
-  const incomeKeywords = ['pemasukan', 'pemasukkan', 'masuk', 'gaji', 'terima', 'dapat', 'bonus', 'transfer masuk', 'cair'];
-  const isIncome = incomeKeywords.some((kw) => lower.includes(kw));
-  const isTransfer =
-    !isIncome &&
-    (/\b(transfer|tf|pindah|kirim)\b/i.test(lower) || /\b[a-z0-9]+\s+ke\s+[a-z0-9]+\b/i.test(lower));
+  // 2. Tentukan Tipe berdasarkan awalan wajib (Transfer vs Income vs Expense)
+  const isIncome = commandPrefix === 'pemasukan' || commandPrefix === 'pemasukkan';
+  const isTransfer = commandPrefix === 'transfer' || commandPrefix === 'tf';
   const type = isIncome ? 'income' : 'expense';
   const flow = isIncome ? 'in' : 'out';
 
