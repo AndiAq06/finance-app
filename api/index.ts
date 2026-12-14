@@ -99,7 +99,7 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   // 1. Ekstrak Nominal Uang
   let amount = 0;
   let matchedNominalString = '';
-  const nomMatch = lower.match(/(?:rp\.?\s*)?(\d+(?:[.,]\d+)?)\s*(jt|juta|m|miliar|rb|ribu|k)?\b/i);
+  const nomMatch = lower.match(/(?:rp\.?\s*)?(\d+(?:[.,]\d+)*)\s*(jt|juta|m|miliar|rb|ribu|k)?\b/i);
   if (nomMatch) {
     matchedNominalString = nomMatch[0];
     const numStr = nomMatch[1];
@@ -339,10 +339,11 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   for (const rw of removeWords) {
     cleanDesc = cleanDesc.replace(new RegExp(`\\b${rw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), '');
   }
-  // Jika user menuliskan nama kategori eksplisit (mis. "makan siang makanan"), hapus kata kategorinya hanya jika masih ada sisa kata barangnya
+  // Jika user menuliskan nama kategori eksplisit (mis. "makan siang makanan" atau "Gaji BPS bri gaji"), hapus kemunculan terakhir kata kategorinya jika masih ada sisa kata barangnya
   if (matchedCategoryToken) {
+    const escapedCat = matchedCategoryToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const withoutCat = cleanDesc
-      .replace(new RegExp(`\\b${matchedCategoryToken.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), '')
+      .replace(new RegExp(`\\b${escapedCat}\\b(?![\\s\\S]*\\b${escapedCat}\\b)`, 'i'), '')
       .replace(/\s+/g, ' ')
       .trim();
     if (withoutCat.length > 0) {
