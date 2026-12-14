@@ -16,13 +16,15 @@ export function SettingsPage() {
 
   // WhatsApp Integration state
   const [waPhone, setWaPhone] = React.useState(user?.phone || '')
+  const [fonnteToken, setFonnteToken] = React.useState(user?.fonnte_token || '')
   const [copiedWebhook, setCopiedWebhook] = React.useState(false)
   const [testMessage, setTestMessage] = React.useState('makanan 30.000')
   const [testReply, setTestReply] = React.useState<string | null>(null)
 
   React.useEffect(() => {
     setWaPhone(user?.phone || '')
-  }, [user?.phone])
+    setFonnteToken(user?.fonnte_token || '')
+  }, [user?.phone, user?.fonnte_token])
 
   const webhookUrl = React.useMemo(() => {
     if (typeof window !== 'undefined' && window.location.origin) {
@@ -33,12 +35,15 @@ export function SettingsPage() {
 
   const savePhoneMutation = useFinanceMutation(
     async () => {
-      const res = await api.put<{ user: UserType }>('/auth/phone', { phone: waPhone })
+      const res = await api.put<{ user: UserType }>('/auth/phone', {
+        phone: waPhone,
+        fonnte_token: fonnteToken,
+      })
       await refresh()
       return res
     },
     {
-      success: 'Nomor WhatsApp berhasil disimpan & ditautkan',
+      success: 'Pengaturan WhatsApp & Token Fonnte berhasil disimpan',
     },
   )
 
@@ -181,26 +186,35 @@ export function SettingsPage() {
         </p>
 
         <div className="space-y-4">
-          {/* 1. Nomor WA */}
-          <Field label="Nomor WhatsApp Anda (format 08... atau 628...)">
-            <div className="flex flex-col sm:flex-row gap-2">
+          {/* 1. Nomor WA & Token Fonnte */}
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Nomor WhatsApp Anda (format 08... atau 628...)">
               <Input
                 type="tel"
                 placeholder="Contoh: 081524190409"
                 value={waPhone}
                 onChange={(e) => setWaPhone(e.target.value)}
-                className="flex-1"
               />
-              <Button
-                variant="primary"
-                onClick={() => savePhoneMutation.mutate()}
-                loading={savePhoneMutation.isPending}
-                className="gap-1.5 shrink-0"
-              >
-                <Save className="size-4" /> Simpan Nomor WA
-              </Button>
-            </div>
-          </Field>
+            </Field>
+            <Field label="Token Device Fonnte (agar bot membalas otomatis di WA)">
+              <Input
+                type="password"
+                placeholder="Salin dari Fonnte → Device → Token"
+                value={fonnteToken}
+                onChange={(e) => setFonnteToken(e.target.value)}
+              />
+            </Field>
+          </div>
+          <div>
+            <Button
+              variant="primary"
+              onClick={() => savePhoneMutation.mutate()}
+              loading={savePhoneMutation.isPending}
+              className="gap-1.5"
+            >
+              <Save className="size-4" /> Simpan Pengaturan WA
+            </Button>
+          </div>
 
           {/* 2. Webhook URL */}
           <Field label="URL Webhook (untuk dipasang di Fonnte / Wablas / Meta Cloud API)">

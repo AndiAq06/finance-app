@@ -8,6 +8,7 @@ export interface User {
   name: string
   email: string
   phone?: string | null
+  fonnte_token?: string | null
   is_demo: boolean
   created_at: string
 }

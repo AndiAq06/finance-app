@@ -22,6 +22,7 @@ let phoneColumnReady = false;
 async function ensurePhoneColumn() {
   if (phoneColumnReady) return;
   await query('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30)');
+  await query('ALTER TABLE users ADD COLUMN IF NOT EXISTS fonnte_token TEXT');
   phoneColumnReady = true;
 }
 
@@ -814,7 +815,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
 
         const userRes = await query(
-          'SELECT id, name, phone FROM users WHERE phone = $1 OR phone = $2 LIMIT 1',
+          'SELECT id, name, phone, fonnte_token FROM users WHERE phone = $1 OR phone = $2 LIMIT 1',
           [p1, p2]
         );
 
@@ -829,6 +830,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         const targetUser = userRes.rows[0];
         const result = await processWhatsAppMessage(Number(targetUser.id), targetUser.name, message);
+
+        // Kirim balasan langsung via Fonnte API jika Token Fonnte tersimpan
+        const fonnteToken = targetUser.fonnte_token || process.env.FONNTE_TOKEN;
+        if (fonnteToken && (result.status === 'success' || result.status === 'error') && result.reply) {
+          try {
+            await fetch('https://api.fonnte.com/send', {
+              method: 'POST',
+              headers: {
+                Authorization: String(fonnteToken),
+              },
+              body: new URLSearchParams({
+                target: senderPhone,
+                message: result.reply,
+              }),
+            });
+          } catch (sendErr) {
+            console.error('Fonnte send reply error:', sendErr);
+          }
+        }
+
         return res.status(200).json({
           ...result,
           message: result.reply,
@@ -855,7 +876,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // 5. Auth: Me
     if (pathname === '/api/auth/me' && req.method === 'GET') {
       await ensurePhoneColumn();
-      const userRes = await query('SELECT id, name, email, phone, is_demo, created_at FROM users WHERE id = $1', [userId]);
+      const userRes = await query('SELECT id, name, email, phone, fonnte_token, is_demo, created_at FROM users WHERE id = $1', [userId]);
       if (userRes.rows.length === 0) {
         return res.status(401).json({ message: 'User not found.' });
       }
@@ -866,6 +887,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           name: userRes.rows[0].name,
           email: userRes.rows[0].email,
           phone: userRes.rows[0].phone || null,
+          fonnte_token: userRes.rows[0].fonnte_token || null,
           is_demo: Boolean(userRes.rows[0].is_demo),
           created_at: userRes.rows[0].created_at,
         },
@@ -873,10 +895,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    // 5b. Update WhatsApp Phone Number
+    // 5b. Update WhatsApp Phone Number & Fonnte Token
     if (pathname === '/api/auth/phone' && req.method === 'PUT') {
       await ensurePhoneColumn();
-      const rawPhone = String((req.body || {}).phone || '').trim();
+      const reqBody = req.body || {};
+      const rawPhone = String(reqBody.phone || '').trim();
+      const rawToken = reqBody.fonnte_token !== undefined ? String(reqBody.fonnte_token || '').trim() : undefined;
       const cleanPhone = rawPhone.replace(/[^0-9]/g, '');
       if (cleanPhone && cleanPhone.length < 8) {
         return res.status(422).json({ message: 'Nomor WhatsApp tidak valid.' });
@@ -896,16 +920,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
       }
 
-      const upd = await query(
-        'UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, email, phone, is_demo, created_at',
-        [normalized, userId]
-      );
+      const upd =
+        rawToken !== undefined
+          ? await query(
+              'UPDATE users SET phone = $1, fonnte_token = $2, updated_at = NOW() WHERE id = $3 RETURNING id, name, email, phone, fonnte_token, is_demo, created_at',
+              [normalized, rawToken || null, userId]
+            )
+          : await query(
+              'UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, email, phone, fonnte_token, is_demo, created_at',
+              [normalized, userId]
+            );
       return res.status(200).json({
         user: {
           id: Number(upd.rows[0].id),
           name: upd.rows[0].name,
           email: upd.rows[0].email,
           phone: upd.rows[0].phone || null,
+          fonnte_token: upd.rows[0].fonnte_token || null,
           is_demo: Boolean(upd.rows[0].is_demo),
           created_at: upd.rows[0].created_at,
         },
