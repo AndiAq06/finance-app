@@ -244,12 +244,11 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     }
 
     const reply =
-      `✅ *Transfer Berhasil Dicatat!*\n\n` +
-      `🔄 *Nominal:* ${formatRupiahText(amount)}\n` +
+      `Berhasil! 🔄 Transfer Anda sebesar *${formatRupiahText(amount)}* telah diproses.\n\n` +
       `📤 *Dari Rekening:* ${fromAcc.name}\n` +
       `📥 *Ke Rekening:* ${toAcc.name}\n` +
       `📅 *Tanggal:* ${todayDate}\n\n` +
-      `_Saldo kedua rekening sudah otomatis diperbarui._`;
+      `_Saldo kedua rekening Anda di Finora sudah otomatis diperbarui._`;
 
     return {
       status: 'success',
@@ -401,15 +400,20 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   }
 
   const emoji = isIncome ? '💰' : '💸';
-  const typeLabel = isIncome ? 'Pemasukan' : 'Pengeluaran';
+  const headline = isIncome
+    ? `Selamat! 🎉 Saldo Anda berhasil masuk sebesar *${formatRupiahText(amount)}*.`
+    : `Terima kasih! 🙏 Transaksi pengeluaran Anda sebesar *${formatRupiahText(amount)}* berhasil diproses.`;
+  const footerNote = isIncome
+    ? `_Saldo rekening Anda di Finora sudah otomatis bertambah!_`
+    : `_Catatan transaksi Anda sudah otomatis tersimpan di Finora._`;
+
   const reply =
-    `✅ *${typeLabel} Berhasil Dicatat!*\n\n` +
-    `${emoji} *Nominal:* ${formatRupiahText(amount)}\n` +
-    `📝 *Keterangan:* ${cleanDesc}\n` +
+    `${headline}\n\n` +
+    `${emoji} *Keterangan:* ${cleanDesc}\n` +
     `📂 *Kategori:* ${selectedCategory ? selectedCategory.name : 'Lainnya'}\n` +
     `💳 *Rekening:* ${selectedAccount.name}\n` +
     `📅 *Tanggal:* ${todayDate}\n\n` +
-    `_Data sudah otomatis masuk ke Finora._`;
+    `${footerNote}`;
 
   return {
     status: 'success',
