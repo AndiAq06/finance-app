@@ -50,6 +50,23 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     return { status: 'ignored', reply: 'Pesan kosong.' };
   }
 
+  // Abaikan pesan balasan dari bot sendiri agar tidak terjadi loop saat Quick Reply aktif
+  const botSignatures = [
+    'RINGKASAN SALDO FINORA',
+    'PANDUAN CHAT BOT FINORA',
+    'Terima kasih! 🙏 Transaksi pengeluaran Anda',
+    'Selamat! 🎉 Saldo Anda berhasil masuk',
+    'Berhasil! 🔄 Transfer Anda',
+    'Nominal uang tidak terdeteksi',
+    'Untuk transfer, sebutkan',
+    'sudah otomatis tersimpan di Finora',
+    'sudah otomatis bertambah',
+    'sudah otomatis diperbarui',
+  ];
+  if (botSignatures.some((sig) => raw.includes(sig))) {
+    return { status: 'ignored', reply: '' };
+  }
+
   // Command: Cek Saldo
   if (['saldo', 'cek saldo', 'info saldo', 'balance', 'dompet'].includes(lower)) {
     const accRes = await query(
@@ -832,27 +849,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const result = await processWhatsAppMessage(Number(targetUser.id), targetUser.name, message);
 
         // Kirim balasan langsung via Fonnte API jika Token Fonnte tersimpan
-        const fonnteToken = targetUser.fonnte_token || process.env.FONNTE_TOKEN;
+        const fonnteToken = String(targetUser.fonnte_token || process.env.FONNTE_TOKEN || '').trim();
+        let fonnteResult: any = null;
         if (fonnteToken && (result.status === 'success' || result.status === 'error') && result.reply) {
           try {
-            await fetch('https://api.fonnte.com/send', {
+            const fRes = await fetch('https://api.fonnte.com/send', {
               method: 'POST',
               headers: {
-                Authorization: String(fonnteToken),
+                Authorization: fonnteToken,
               },
               body: new URLSearchParams({
                 target: senderPhone,
                 message: result.reply,
               }),
             });
-          } catch (sendErr) {
+            fonnteResult = await fRes.json().catch(() => ({ status: fRes.status }));
+          } catch (sendErr: any) {
             console.error('Fonnte send reply error:', sendErr);
+            fonnteResult = { error: sendErr?.message || 'fetch failed' };
           }
         }
 
         return res.status(200).json({
           ...result,
           message: result.reply,
+          fonnte_sent: fonnteResult,
         });
       }
     }
