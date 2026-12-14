@@ -1,17 +1,59 @@
 import * as React from 'react'
 import {
-  User, Palette, Bell, Save, LogOut,
+  User, Palette, Bell, Save, LogOut, MessageCircle, Copy, Check, Send,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { useAuth, applyTheme } from '@/providers/auth'
 import { api } from '@/lib/api'
 import { useFinanceMutation } from '@/lib/queries'
 import { Card, Badge, Switch } from '@/components/ui/primitives'
 import { Button } from '@/components/ui/button'
-import { Field, Select } from '@/components/ui/input'
-import type { Preferences } from '@/types'
+import { Field, Input, Select } from '@/components/ui/input'
+import type { Preferences, User as UserType } from '@/types'
 
 export function SettingsPage() {
-  const { user, preferences, setPreferences, logout } = useAuth()
+  const { user, preferences, setPreferences, logout, refresh } = useAuth()
+
+  // WhatsApp Integration state
+  const [waPhone, setWaPhone] = React.useState(user?.phone || '')
+  const [copiedWebhook, setCopiedWebhook] = React.useState(false)
+  const [testMessage, setTestMessage] = React.useState('makanan 30.000')
+  const [testReply, setTestReply] = React.useState<string | null>(null)
+
+  React.useEffect(() => {
+    setWaPhone(user?.phone || '')
+  }, [user?.phone])
+
+  const webhookUrl = React.useMemo(() => {
+    if (typeof window !== 'undefined' && window.location.origin) {
+      return `${window.location.origin}/api/webhooks/whatsapp`
+    }
+    return 'https://finora-andi.vercel.app/api/webhooks/whatsapp'
+  }, [])
+
+  const savePhoneMutation = useFinanceMutation(
+    async () => {
+      const res = await api.put<{ user: UserType }>('/auth/phone', { phone: waPhone })
+      await refresh()
+      return res
+    },
+    {
+      success: 'Nomor WhatsApp berhasil disimpan & ditautkan',
+    },
+  )
+
+  const testWaMutation = useFinanceMutation(
+    async () => {
+      const res = await api.post<{ status: string; reply: string }>('/webhooks/whatsapp/test', {
+        message: testMessage,
+      })
+      setTestReply(res.reply)
+      return res
+    },
+    {
+      success: 'Pesan WhatsApp berhasil diproses',
+    },
+  )
 
   // Preferences form
   const [currency, setCurrency] = React.useState(preferences?.currency || 'IDR')
@@ -119,6 +161,107 @@ export function SettingsPage() {
           >
             <LogOut className="size-4" /> Keluar dari Akun
           </Button>
+        </div>
+      </Card>
+
+      {/* Integrasi WhatsApp Bot */}
+      <Card className="p-6">
+        <div className="flex items-center justify-between mb-4 pb-3 border-b border-border gap-2">
+          <div className="flex items-center gap-2">
+            <MessageCircle className="size-4 text-income" />
+            <h2 className="text-base font-bold text-fg">Integrasi WhatsApp Bot</h2>
+          </div>
+          <Badge tone={user?.phone ? 'income' : 'warning'}>
+            {user?.phone ? `Terhubung: ${user.phone}` : 'Belum Ditautkan'}
+          </Badge>
+        </div>
+
+        <p className="text-xs text-fg-muted mb-4">
+          Catat transaksi otomatis cukup dengan mengetik di WhatsApp (misal: <code className="px-1.5 py-0.5 rounded bg-surface-2 font-semibold text-fg">makanan 30.000</code>, <code className="px-1.5 py-0.5 rounded bg-surface-2 font-semibold text-fg">beli bensin 50rb bca</code>, atau <code className="px-1.5 py-0.5 rounded bg-surface-2 font-semibold text-fg">saldo</code>).
+        </p>
+
+        <div className="space-y-4">
+          {/* 1. Nomor WA */}
+          <Field label="Nomor WhatsApp Anda (format 08... atau 628...)">
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                type="tel"
+                placeholder="Contoh: 081524190409"
+                value={waPhone}
+                onChange={(e) => setWaPhone(e.target.value)}
+                className="flex-1"
+              />
+              <Button
+                variant="primary"
+                onClick={() => savePhoneMutation.mutate()}
+                loading={savePhoneMutation.isPending}
+                className="gap-1.5 shrink-0"
+              >
+                <Save className="size-4" /> Simpan Nomor WA
+              </Button>
+            </div>
+          </Field>
+
+          {/* 2. Webhook URL */}
+          <Field label="URL Webhook (untuk dipasang di Fonnte / Wablas / Meta Cloud API)">
+            <div className="flex gap-2">
+              <Input
+                readOnly
+                value={webhookUrl}
+                className="flex-1 font-mono text-xs bg-surface-2/60"
+              />
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  navigator.clipboard.writeText(webhookUrl)
+                  setCopiedWebhook(true)
+                  toast.success('URL Webhook disalin!')
+                  setTimeout(() => setCopiedWebhook(false), 2000)
+                }}
+                className="gap-1.5 shrink-0"
+              >
+                {copiedWebhook ? <Check className="size-4 text-income" /> : <Copy className="size-4" />}
+                {copiedWebhook ? 'Disalin' : 'Salin'}
+              </Button>
+            </div>
+          </Field>
+
+          {/* 3. Test Langsung dari Website */}
+          <div className="pt-3 border-t border-border">
+            <label className="block text-xs font-bold text-fg mb-1.5">
+              Test Chat Otomatis (Langsung Masuk ke Transaksi Anda)
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                placeholder="Ketik misal: makanan 30.000"
+                value={testMessage}
+                onChange={(e) => setTestMessage(e.target.value)}
+                className="flex-1"
+              />
+              <Button
+                variant="secondary"
+                onClick={() => testWaMutation.mutate()}
+                loading={testWaMutation.isPending}
+                disabled={!testMessage.trim()}
+                className="gap-1.5 shrink-0"
+              >
+                <Send className="size-4" /> Kirim Test
+              </Button>
+            </div>
+            {testReply && (
+              <div className="mt-3 rounded-xl border border-border bg-surface-2/60 p-3.5 text-xs text-fg whitespace-pre-line">
+                {testReply}
+              </div>
+            )}
+          </div>
+
+          {/* 4. Panduan Singkat Fonnte */}
+          <div className="rounded-xl border border-border bg-surface-2/40 p-3.5 text-xs text-fg-muted space-y-1">
+            <p className="font-bold text-fg">Cara Menghubungkan ke WhatsApp Pribadi (via Fonnte):</p>
+            <p>1. Simpan nomor WA Anda di atas (misal <strong className="text-fg">081524190409</strong>).</p>
+            <p>2. Daftar di <strong className="text-fg">fonnte.com</strong> → hubungkan perangkat (scan QR WA seperti WA Web).</p>
+            <p>3. Masuk ke menu <strong className="text-fg">Device → Edit → Webhook URL</strong>, tempel URL Webhook di atas, lalu aktifkan Webhook & Autoreply.</p>
+          </div>
         </div>
       </Card>
 

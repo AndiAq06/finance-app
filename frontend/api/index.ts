@@ -18,6 +18,272 @@ async function query(text: string, params?: any[]) {
   return pool.query(text, params);
 }
 
+let phoneColumnReady = false;
+async function ensurePhoneColumn() {
+  if (phoneColumnReady) return;
+  await query('ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(30)');
+  phoneColumnReady = true;
+}
+
+function normalizePhoneVariants(rawPhone: string): [string, string] {
+  const clean = String(rawPhone || '').replace(/[^0-9]/g, '');
+  if (!clean) return ['', ''];
+  if (clean.startsWith('62')) {
+    return [clean, '0' + clean.slice(2)];
+  }
+  if (clean.startsWith('0')) {
+    return [clean, '62' + clean.slice(1)];
+  }
+  return [clean, '62' + clean];
+}
+
+function formatRupiahText(num: number): string {
+  return 'Rp ' + Math.round(num).toLocaleString('id-ID');
+}
+
+async function processWhatsAppMessage(userId: number, userName: string, message: string) {
+  const raw = String(message || '').trim();
+  const lower = raw.toLowerCase();
+
+  if (!raw) {
+    return { status: 'ignored', reply: 'Pesan kosong.' };
+  }
+
+  // Command: Cek Saldo
+  if (['saldo', 'cek saldo', 'info saldo', 'balance', 'dompet'].includes(lower)) {
+    const accRes = await query(
+      `SELECT a.id, a.name, a.opening_balance,
+        COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.flow = 'in'), 0) as total_in,
+        COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.flow = 'out'), 0) as total_out
+       FROM accounts a
+       WHERE a.user_id = $1 AND a.is_active = true
+       ORDER BY a.id ASC`,
+      [userId]
+    );
+
+    let reply = `📊 *RINGKASAN SALDO FINORA*\nHalo, ${userName}!\n\n`;
+    let totalSaldo = 0;
+    for (const acc of accRes.rows) {
+      const bal = Number(acc.opening_balance || 0) + Number(acc.total_in || 0) - Number(acc.total_out || 0);
+      totalSaldo += bal;
+      reply += `• ${acc.name}: ${formatRupiahText(bal)}\n`;
+    }
+    reply += `\n*Total Saldo:* ${formatRupiahText(totalSaldo)}\n`;
+    reply += `━━━━━━━━━━━━━━━\n`;
+    reply += `Ketik misalnya: _"makanan 30.000"_ untuk mencatat pengeluaran.`;
+
+    return { status: 'success', reply };
+  }
+
+  // Command: Bantuan
+  if (['bantuan', 'help', 'menu', 'panduan'].includes(lower)) {
+    const reply =
+      `💡 *PANDUAN CHAT BOT FINORA*\n\n` +
+      `Anda bisa mencatat transaksi dengan mengetik pesan santai:\n\n` +
+      `1️⃣ *Pengeluaran:*\n` +
+      `• _"makanan 30.000"_\n` +
+      `• _"membeli makanan 30rb"_\n` +
+      `• _"beli bensin 50rb bca"_\n` +
+      `• _"kopi kenangan 25k gopay"_\n\n` +
+      `2️⃣ *Pemasukan:*\n` +
+      `• _"gaji 8jt masuk mandiri"_\n` +
+      `• _"dapat transfer 150rb"_\n\n` +
+      `3️⃣ *Cek Saldo:*\n` +
+      `• Ketik _"saldo"_`;
+
+    return { status: 'success', reply };
+  }
+
+  // 1. Ekstrak Nominal Uang
+  let amount = 0;
+  let matchedNominalString = '';
+  const nomMatch = lower.match(/(?:rp\.?\s*)?(\d+(?:[.,]\d+)?)\s*(jt|juta|m|miliar|rb|ribu|k)?\b/i);
+  if (nomMatch) {
+    matchedNominalString = nomMatch[0];
+    const numStr = nomMatch[1];
+    const unit = (nomMatch[2] || '').toLowerCase();
+
+    if (unit === 'jt' || unit === 'juta' || unit === 'm') {
+      const parsed = /^\d{1,3}(\.\d{3})+$/.test(numStr)
+        ? Number(numStr.replace(/\./g, ''))
+        : Number(numStr.replace(',', '.'));
+      amount = parsed * 1000000;
+    } else if (unit === 'rb' || unit === 'ribu' || unit === 'k') {
+      const parsed = /^\d{1,3}(\.\d{3})+$/.test(numStr)
+        ? Number(numStr.replace(/\./g, ''))
+        : Number(numStr.replace(',', '.'));
+      amount = parsed * 1000;
+    } else {
+      const cleanDigits = numStr.replace(/[^0-9]/g, '');
+      amount = Number(cleanDigits);
+    }
+  }
+
+  if (!amount || amount <= 0 || Number.isNaN(amount)) {
+    const reply =
+      `⚠️ Nominal uang tidak terdeteksi dalam pesan Anda.\n\n` +
+      `Contoh format penulisan:\n` +
+      `👉 _"makanan 30.000"_\n` +
+      `👉 _"membeli makanan 30rb"_\n` +
+      `👉 _"beli bensin 50rb bca"_`;
+    return { status: 'unrecognized', reply };
+  }
+
+  // 2. Tentukan Tipe & Arus (Income vs Expense)
+  const incomeKeywords = ['pemasukan', 'masuk', 'gaji', 'terima', 'dapat', 'bonus', 'transfer masuk', 'cair'];
+  const isIncome = incomeKeywords.some((kw) => lower.includes(kw));
+  const type = isIncome ? 'income' : 'expense';
+  const flow = isIncome ? 'in' : 'out';
+
+  // 3. Cocokkan Akun / Rekening
+  const accRes = await query(
+    'SELECT id, name FROM accounts WHERE user_id = $1 AND is_active = true ORDER BY id ASC',
+    [userId]
+  );
+  if (accRes.rows.length === 0) {
+    return {
+      status: 'error',
+      reply: '⚠️ Anda belum memiliki rekening aktif di Finora. Silakan buat rekening terlebih dahulu di website.',
+    };
+  }
+  let selectedAccount = accRes.rows[0];
+  for (const acc of accRes.rows) {
+    const accName = String(acc.name || '').toLowerCase();
+    if (accName && lower.includes(accName)) {
+      selectedAccount = acc;
+      break;
+    }
+  }
+
+  // 4. Cocokkan Kategori
+  const catRes = await query(
+    'SELECT id, name FROM categories WHERE (user_id = $1 OR user_id IS NULL) AND type = $2 ORDER BY user_id DESC NULLS LAST, id ASC',
+    [userId, type]
+  );
+  const categoryKeywords: Record<string, string[]> = {
+    makanan: ['makanan', 'makan', 'minuman', 'minum', 'malam', 'siang', 'pagi', 'sarapan', 'dinner', 'lunch', 'kopi', 'kafe', 'resto', 'jajan', 'snack', 'food', 'bakso', 'nasi', 'mie', 'ayam', 'warung'],
+    transportasi: ['bensin', 'pertalite', 'pertamax', 'solar', 'parkir', 'tol', 'gojek', 'grab', 'ojol', 'service', 'cuci', 'transport'],
+    belanja: ['belanja', 'supermarket', 'pasar', 'indomaret', 'alfamart', 'shopee', 'tokopedia', 'baju', 'kaos', 'kebutuhan'],
+    tagihan: ['listrik', 'pln', 'pdam', 'air', 'wifi', 'internet', 'pulsa', 'kuota', 'kontrakan', 'sewa', 'bpjs', 'tagihan'],
+    hiburan: ['nonton', 'bioskop', 'game', 'steam', 'netflix', 'spotify', 'jalan-jalan', 'liburan', 'hiburan'],
+    kesehatan: ['obat', 'apotek', 'dokter', 'rumah sakit', 'klinik', 'vitamin', 'kesehatan'],
+    gaji: ['gaji', 'payroll', 'salary', 'honor', 'upah'],
+    investasi: ['dividen', 'reksadana', 'saham', 'crypto', 'bunga'],
+  };
+
+  let selectedCategory: any = null;
+  for (const cat of catRes.rows) {
+    const catLower = String(cat.name || '').toLowerCase();
+    if (catLower && lower.includes(catLower)) {
+      selectedCategory = cat;
+      break;
+    }
+    for (const [group, words] of Object.entries(categoryKeywords)) {
+      if (catLower.includes(group)) {
+        const matched = words.some((w) => new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lower));
+        if (matched) {
+          selectedCategory = cat;
+          break;
+        }
+      }
+    }
+    if (selectedCategory) break;
+  }
+  if (!selectedCategory && catRes.rows.length > 0) {
+    selectedCategory = catRes.rows[0];
+  }
+
+  // 5. Bersihkan Deskripsi
+  let cleanDesc = raw;
+  if (matchedNominalString) {
+    cleanDesc = cleanDesc.replace(new RegExp(matchedNominalString.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '');
+  }
+  const removeWords = [
+    'pengeluaran', 'pemasukan', 'sebesar', 'seharga', 'senilai',
+    'membeli', 'beli', 'bayar', 'buat', 'untuk', 'pake', 'pakai', 'lewat', 'dari', 'ke',
+  ];
+  if (selectedAccount?.name) {
+    removeWords.push(String(selectedAccount.name).toLowerCase());
+  }
+  for (const rw of removeWords) {
+    cleanDesc = cleanDesc.replace(new RegExp(`\\b${rw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'), '');
+  }
+  cleanDesc = cleanDesc.replace(/\s+/g, ' ').trim();
+  if (!cleanDesc) {
+    cleanDesc = selectedCategory ? selectedCategory.name : (isIncome ? 'Pemasukan' : 'Pengeluaran');
+  } else {
+    cleanDesc = cleanDesc.charAt(0).toUpperCase() + cleanDesc.slice(1);
+  }
+
+  // 6. Tanggal hari ini sesuai timezone user (default Asia/Makassar / Asia/Jakarta)
+  const prefRes = await query('SELECT timezone FROM preferences WHERE user_id = $1', [userId]);
+  const tz = prefRes.rows[0]?.timezone || 'Asia/Makassar';
+  let todayDate = new Date().toISOString().slice(0, 10);
+  try {
+    todayDate = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
+  } catch {
+    // fallback ISO UTC
+  }
+
+  // 7. Simpan Transaksi ke Database
+  const insertRes = await query(
+    `INSERT INTO transactions (user_id, account_id, category_id, type, flow, date, amount, description, notes, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW()) RETURNING id`,
+    [
+      userId,
+      selectedAccount.id,
+      selectedCategory ? selectedCategory.id : null,
+      type,
+      flow,
+      todayDate,
+      amount.toFixed(2),
+      cleanDesc,
+      'Dicatat otomatis via WhatsApp Chat',
+    ]
+  );
+
+  // Simpan notifikasi agar muncul di web
+  try {
+    const emojiNotif = isIncome ? '💰' : '💸';
+    await query(
+      `INSERT INTO notifications (user_id, type, title, message, link, severity, created_at, updated_at)
+       VALUES ($1, 'whatsapp_tx', $2, $3, '/transactions', 'info', NOW(), NOW())`,
+      [
+        userId,
+        `${emojiNotif} Transaksi WhatsApp`,
+        `${cleanDesc} sebesar ${formatRupiahText(amount)} (${selectedCategory?.name || 'Lainnya'}) dicatat via WhatsApp.`,
+      ]
+    );
+  } catch {
+    // Abaikan jika tabel notifications berbeda
+  }
+
+  const emoji = isIncome ? '💰' : '💸';
+  const typeLabel = isIncome ? 'Pemasukan' : 'Pengeluaran';
+  const reply =
+    `✅ *${typeLabel} Berhasil Dicatat!*\n\n` +
+    `${emoji} *Nominal:* ${formatRupiahText(amount)}\n` +
+    `📝 *Keterangan:* ${cleanDesc}\n` +
+    `📂 *Kategori:* ${selectedCategory ? selectedCategory.name : 'Lainnya'}\n` +
+    `💳 *Rekening:* ${selectedAccount.name}\n` +
+    `📅 *Tanggal:* ${todayDate}\n\n` +
+    `_Data sudah otomatis masuk ke Finora._`;
+
+  return {
+    status: 'success',
+    reply,
+    transaction: {
+      id: Number(insertRes.rows[0].id),
+      type,
+      amount: amount.toFixed(2),
+      description: cleanDesc,
+      category: selectedCategory ? selectedCategory.name : null,
+      account: selectedAccount.name,
+      date: todayDate,
+    },
+  };
+}
+
 function parseCookies(header?: string): Record<string, string> {
   if (!header) return {};
   const map: Record<string, string> = {};
@@ -339,6 +605,91 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json({ message: 'Berhasil keluar.' });
     }
 
+    // 4b. Public WhatsApp Webhook (Fonnte, Wablas, Meta Cloud API, Generic)
+    if (pathname === '/api/webhooks/whatsapp') {
+      if (req.method === 'GET') {
+        const mode = url.searchParams.get('hub.mode') || url.searchParams.get('hub_mode');
+        const token = url.searchParams.get('hub.verify_token') || url.searchParams.get('hub_verify_token');
+        const challenge = url.searchParams.get('hub.challenge') || url.searchParams.get('hub_challenge');
+
+        if (mode === 'subscribe') {
+          const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'finora_secret_token_123';
+          if (token === verifyToken) {
+            res.setHeader('Content-Type', 'text/plain');
+            return res.status(200).send(challenge || '');
+          }
+          return res.status(403).json({ message: 'Verification failed' });
+        }
+
+        return res.status(200).json({
+          status: 'ok',
+          message: 'Finora WhatsApp Webhook aktif dan siap menerima pesan.',
+        });
+      }
+
+      if (req.method === 'POST') {
+        await ensurePhoneColumn();
+        const body = req.body || {};
+        let message = '';
+        let senderPhone = '';
+
+        // Format Fonnte: message & sender
+        if (body.message && body.sender) {
+          message = String(body.message);
+          senderPhone = String(body.sender);
+        }
+        // Format Wablas: message & phone
+        else if (body.message && body.phone) {
+          message = String(body.message);
+          senderPhone = String(body.phone);
+        }
+        // Format Meta Cloud API
+        else if (body.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) {
+          const msgObj = body.entry[0].changes[0].value.messages[0];
+          message = String(msgObj?.text?.body || '');
+          senderPhone = String(msgObj?.from || '');
+        }
+        // Generic JSON payload
+        else {
+          message = String(body.text || body.message || '');
+          senderPhone = String(body.phone || body.sender || body.from || '');
+        }
+
+        if (!message.trim()) {
+          return res.status(200).json({ status: 'ignored', message: 'Pesan kosong' });
+        }
+
+        const [p1, p2] = normalizePhoneVariants(senderPhone);
+        if (!p1) {
+          return res.status(200).json({
+            status: 'error',
+            reply: '⚠️ Nomor pengirim tidak terdeteksi.',
+          });
+        }
+
+        const userRes = await query(
+          'SELECT id, name, phone FROM users WHERE phone = $1 OR phone = $2 LIMIT 1',
+          [p1, p2]
+        );
+
+        if (userRes.rows.length === 0) {
+          return res.status(200).json({
+            status: 'error',
+            reply:
+              `⚠️ Nomor WhatsApp (${senderPhone}) belum terhubung ke akun Finora.\n\n` +
+              `Silakan buka Pengaturan di website Finora lalu masukkan nomor WhatsApp Anda (${p2 || p1}).`,
+          });
+        }
+
+        const targetUser = userRes.rows[0];
+        const result = await processWhatsAppMessage(Number(targetUser.id), targetUser.name, message);
+        return res.status(200).json({
+          ...result,
+          message: result.reply,
+        });
+      }
+    }
+
     // From here, user MUST be authenticated
     const authUser = getUserFromReq(req);
     if (!authUser) {
@@ -357,7 +708,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // 5. Auth: Me
     if (pathname === '/api/auth/me' && req.method === 'GET') {
-      const userRes = await query('SELECT id, name, email, is_demo, created_at FROM users WHERE id = $1', [userId]);
+      await ensurePhoneColumn();
+      const userRes = await query('SELECT id, name, email, phone, is_demo, created_at FROM users WHERE id = $1', [userId]);
       if (userRes.rows.length === 0) {
         return res.status(401).json({ message: 'User not found.' });
       }
@@ -367,11 +719,65 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           id: Number(userRes.rows[0].id),
           name: userRes.rows[0].name,
           email: userRes.rows[0].email,
+          phone: userRes.rows[0].phone || null,
           is_demo: Boolean(userRes.rows[0].is_demo),
           created_at: userRes.rows[0].created_at,
         },
         preferences: prefRes.rows[0] || null,
       });
+    }
+
+    // 5b. Update WhatsApp Phone Number
+    if (pathname === '/api/auth/phone' && req.method === 'PUT') {
+      await ensurePhoneColumn();
+      const rawPhone = String((req.body || {}).phone || '').trim();
+      const cleanPhone = rawPhone.replace(/[^0-9]/g, '');
+      if (cleanPhone && cleanPhone.length < 8) {
+        return res.status(422).json({ message: 'Nomor WhatsApp tidak valid.' });
+      }
+      const normalized = cleanPhone
+        ? (cleanPhone.startsWith('62') ? '0' + cleanPhone.slice(2) : cleanPhone)
+        : null;
+
+      if (normalized) {
+        const [p1, p2] = normalizePhoneVariants(normalized);
+        const dup = await query(
+          'SELECT id FROM users WHERE (phone = $1 OR phone = $2) AND id != $3 LIMIT 1',
+          [p1, p2, userId]
+        );
+        if (dup.rows.length > 0) {
+          return res.status(422).json({ message: 'Nomor WhatsApp ini sudah terhubung dengan akun lain.' });
+        }
+      }
+
+      const upd = await query(
+        'UPDATE users SET phone = $1, updated_at = NOW() WHERE id = $2 RETURNING id, name, email, phone, is_demo, created_at',
+        [normalized, userId]
+      );
+      return res.status(200).json({
+        user: {
+          id: Number(upd.rows[0].id),
+          name: upd.rows[0].name,
+          email: upd.rows[0].email,
+          phone: upd.rows[0].phone || null,
+          is_demo: Boolean(upd.rows[0].is_demo),
+          created_at: upd.rows[0].created_at,
+        },
+      });
+    }
+
+    // 5c. Test WhatsApp Chat Parser (langsung dari halaman Pengaturan)
+    if (pathname === '/api/webhooks/whatsapp/test' && req.method === 'POST') {
+      const msg = String((req.body || {}).message || '').trim();
+      if (!msg) {
+        return res.status(422).json({ message: 'Pesan simulasi tidak boleh kosong.' });
+      }
+      const userRes = await query('SELECT id, name FROM users WHERE id = $1', [userId]);
+      if (userRes.rows.length === 0) {
+        return res.status(401).json({ message: 'User not found.' });
+      }
+      const result = await processWhatsAppMessage(userId, userRes.rows[0].name, msg);
+      return res.status(200).json(result);
     }
 
     // 6. Update Preferences
