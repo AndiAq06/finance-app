@@ -42,6 +42,13 @@ function formatRupiahText(num: number): string {
   return 'Rp ' + Math.round(num).toLocaleString('id-ID');
 }
 
+function formatMonthLabel(ym: string): string {
+  const [y, m] = String(ym || '').split('-');
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+  const idx = Number(m) - 1;
+  return idx >= 0 && idx < 12 ? `${months[idx]} ${y}` : ym;
+}
+
 async function processWhatsAppMessage(userId: number, userName: string, message: string) {
   const raw = String(message || '').trim();
   const lower = raw.toLowerCase();
@@ -53,6 +60,11 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
   // Abaikan pesan balasan dari bot sendiri agar tidak terjadi loop saat Quick Reply aktif
   const botSignatures = [
     'RINGKASAN SALDO FINORA',
+    'REKAP PENGELUARAN PER BULAN',
+    'REKAP PEMASUKAN PER BULAN',
+    'RINGKASAN KEUANGAN BULAN INI',
+    'DAFTAR TAGIHAN RUTIN',
+    'RINGKASAN HUTANG & PIUTANG',
     'PANDUAN CHAT BOT FINORA',
     'Terima kasih! 🙏 Transaksi pengeluaran Anda',
     'Selamat! 🎉 Saldo Anda berhasil masuk',
@@ -67,8 +79,8 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
     return { status: 'ignored', reply: '' };
   }
 
-  // Command: Cek Saldo
-  if (['saldo', 'cek saldo', 'info saldo', 'balance', 'dompet'].includes(lower)) {
+  // Command: /ceksaldo (atau saldo)
+  if (['/ceksaldo', 'ceksaldo', 'saldo', 'cek saldo', 'info saldo', 'balance', 'dompet'].includes(lower)) {
     const accRes = await query(
       `SELECT a.id, a.name, a.opening_balance,
         COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.flow = 'in'), 0) as total_in,
@@ -86,15 +98,216 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
       totalSaldo += bal;
       reply += `• ${acc.name}: ${formatRupiahText(bal)}\n`;
     }
-    reply += `\n*Total Saldo:* ${formatRupiahText(totalSaldo)}\n`;
+    reply += `\n*Total Saldo Keseluruhan:* ${formatRupiahText(totalSaldo)}\n`;
     reply += `━━━━━━━━━━━━━━━\n`;
-    reply += `Ketik misalnya: _"makanan 30.000"_ untuk mencatat pengeluaran.`;
+    reply += `Ketik _/menu_ untuk melihat semua shortcut.`;
 
     return { status: 'success', reply };
   }
 
-  // Command: Bantuan
-  if (['bantuan', 'help', 'menu', 'panduan'].includes(lower)) {
+  // Command: /cekpengeluaran (rekap pengeluaran per bulan + top kategori bulan ini)
+  if (['/cekpengeluaran', 'cekpengeluaran', '/pengeluaran'].includes(lower)) {
+    const monthlyRes = await query(
+      `SELECT to_char(date, 'YYYY-MM') as ym, SUM(amount) as total, COUNT(*) as count
+       FROM transactions
+       WHERE user_id = $1 AND flow = 'out' AND type != 'transfer'
+       GROUP BY to_char(date, 'YYYY-MM')
+       ORDER BY ym DESC
+       LIMIT 12`,
+      [userId]
+    );
+
+    const prefRes = await query('SELECT timezone FROM preferences WHERE user_id = $1', [userId]);
+    const tz = prefRes.rows[0]?.timezone || 'Asia/Makassar';
+    let currentYm = new Date().toISOString().slice(0, 7);
+    try {
+      currentYm = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date()).slice(0, 7);
+    } catch {
+      // fallback
+    }
+
+    const catRes = await query(
+      `SELECT COALESCE(c.name, 'Lainnya') as cat_name, SUM(t.amount) as total
+       FROM transactions t
+       LEFT JOIN categories c ON t.category_id = c.id
+       WHERE t.user_id = $1 AND t.flow = 'out' AND t.type != 'transfer' AND to_char(t.date, 'YYYY-MM') = $2
+       GROUP BY c.name
+       ORDER BY total DESC
+       LIMIT 5`,
+      [userId, currentYm]
+    );
+
+    let reply = `📉 *REKAP PENGELUARAN PER BULAN*\nHalo, ${userName}!\n\n`;
+    if (monthlyRes.rows.length === 0) {
+      reply += `Belum ada pengeluaran yang tercatat.\n`;
+    } else {
+      for (const row of monthlyRes.rows) {
+        const mark = row.ym === currentYm ? ' *(Bulan Ini)*' : '';
+        reply += `• ${formatMonthLabel(row.ym)}${mark}: *${formatRupiahText(Number(row.total))}* (${row.count}x)\n`;
+      }
+    }
+
+    if (catRes.rows.length > 0) {
+      reply += `\n🏷️ *Kategori Terbesar (${formatMonthLabel(currentYm)}):*\n`;
+      for (const c of catRes.rows) {
+        reply += `• ${c.cat_name}: ${formatRupiahText(Number(c.total))}\n`;
+      }
+    }
+
+    return { status: 'success', reply: reply.trim() };
+  }
+
+  // Command: /cekpemasukan (rekap pemasukan per bulan)
+  if (['/cekpemasukan', 'cekpemasukan', '/pemasukan'].includes(lower)) {
+    const monthlyRes = await query(
+      `SELECT to_char(date, 'YYYY-MM') as ym, SUM(amount) as total, COUNT(*) as count
+       FROM transactions
+       WHERE user_id = $1 AND flow = 'in' AND type != 'transfer'
+       GROUP BY to_char(date, 'YYYY-MM')
+       ORDER BY ym DESC
+       LIMIT 12`,
+      [userId]
+    );
+
+    const prefRes = await query('SELECT timezone FROM preferences WHERE user_id = $1', [userId]);
+    const tz = prefRes.rows[0]?.timezone || 'Asia/Makassar';
+    let currentYm = new Date().toISOString().slice(0, 7);
+    try {
+      currentYm = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date()).slice(0, 7);
+    } catch {
+      // fallback
+    }
+
+    let reply = `📈 *REKAP PEMASUKAN PER BULAN*\nHalo, ${userName}!\n\n`;
+    if (monthlyRes.rows.length === 0) {
+      reply += `Belum ada pemasukan yang tercatat.\n`;
+    } else {
+      for (const row of monthlyRes.rows) {
+        const mark = row.ym === currentYm ? ' *(Bulan Ini)*' : '';
+        reply += `• ${formatMonthLabel(row.ym)}${mark}: *${formatRupiahText(Number(row.total))}* (${row.count}x)\n`;
+      }
+    }
+
+    return { status: 'success', reply: reply.trim() };
+  }
+
+  // Command: /ringkasan atau /laporan (ringkasan arus kas bulan ini + total saldo)
+  if (['/ringkasan', 'ringkasan', '/laporan', 'laporan'].includes(lower)) {
+    const prefRes = await query('SELECT timezone FROM preferences WHERE user_id = $1', [userId]);
+    const tz = prefRes.rows[0]?.timezone || 'Asia/Makassar';
+    let currentYm = new Date().toISOString().slice(0, 7);
+    try {
+      currentYm = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date()).slice(0, 7);
+    } catch {
+      // fallback
+    }
+
+    const txRes = await query(
+      `SELECT flow, SUM(amount) as total, COUNT(*) as count
+       FROM transactions
+       WHERE user_id = $1 AND type != 'transfer' AND to_char(date, 'YYYY-MM') = $2
+       GROUP BY flow`,
+      [userId, currentYm]
+    );
+    let inc = 0;
+    let exp = 0;
+    let cnt = 0;
+    for (const r of txRes.rows) {
+      if (r.flow === 'in') inc += Number(r.total);
+      if (r.flow === 'out') exp += Number(r.total);
+      cnt += Number(r.count);
+    }
+
+    const accRes = await query(
+      `SELECT a.opening_balance,
+        COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.flow = 'in'), 0) as total_in,
+        COALESCE((SELECT SUM(amount) FROM transactions t WHERE t.account_id = a.id AND t.flow = 'out'), 0) as total_out
+       FROM accounts a WHERE a.user_id = $1 AND a.is_active = true`,
+      [userId]
+    );
+    let totalSaldo = 0;
+    for (const acc of accRes.rows) {
+      totalSaldo += Number(acc.opening_balance || 0) + Number(acc.total_in || 0) - Number(acc.total_out || 0);
+    }
+
+    const net = inc - exp;
+    const netSign = net >= 0 ? '+' : '-';
+    const reply =
+      `📋 *RINGKASAN KEUANGAN BULAN INI (${formatMonthLabel(currentYm)})*\n\n` +
+      `💰 *Pemasukan:* ${formatRupiahText(inc)}\n` +
+      `💸 *Pengeluaran:* ${formatRupiahText(exp)}\n` +
+      `⚖️ *Arus Kas Bersih:* ${netSign}${formatRupiahText(Math.abs(net))}\n` +
+      `🧾 *Jumlah Transaksi:* ${cnt}x\n\n` +
+      `🏦 *Total Saldo Sekarang:* ${formatRupiahText(totalSaldo)}`;
+
+    return { status: 'success', reply };
+  }
+
+  // Command: /cektagihan (daftar tagihan rutin yang aktif)
+  if (['/cektagihan', 'cektagihan', '/tagihan'].includes(lower)) {
+    const billsRes = await query(
+      `SELECT name, amount, next_due_date, frequency
+       FROM bills
+       WHERE user_id = $1 AND is_active = true
+       ORDER BY next_due_date ASC
+       LIMIT 10`,
+      [userId]
+    );
+
+    let reply = `🗓️ *DAFTAR TAGIHAN RUTIN*\n\n`;
+    if (billsRes.rows.length === 0) {
+      reply += `Tidak ada tagihan rutin aktif saat ini.`;
+    } else {
+      let totalBills = 0;
+      for (const b of billsRes.rows) {
+        const amt = Number(b.amount || 0);
+        totalBills += amt;
+        const due = b.next_due_date ? new Date(b.next_due_date).toISOString().slice(0, 10) : '-';
+        reply += `• *${b.name}*: ${formatRupiahText(amt)} (Jatuh tempo: ${due})\n`;
+      }
+      reply += `\n*Total Tagihan Aktif:* ${formatRupiahText(totalBills)}`;
+    }
+
+    return { status: 'success', reply };
+  }
+
+  // Command: /cekhutang (ringkasan hutang & piutang)
+  if (['/cekhutang', 'cekhutang', '/hutang'].includes(lower)) {
+    const debtsRes = await query(
+      `SELECT d.type, d.party_name, d.amount, d.due_date,
+        COALESCE((SELECT SUM(amount) FROM debt_payments dp WHERE dp.debt_id = d.id), 0) as paid_amount
+       FROM debts d
+       WHERE d.user_id = $1 AND d.status != 'paid'
+       ORDER BY d.due_date ASC NULLS LAST`,
+      [userId]
+    );
+
+    let reply = `🤝 *RINGKASAN HUTANG & PIUTANG*\n\n`;
+    if (debtsRes.rows.length === 0) {
+      reply += `Tidak ada catatan hutang atau piutang yang belum lunas.`;
+    } else {
+      let totHutang = 0;
+      let totPiutang = 0;
+      for (const d of debtsRes.rows) {
+        const rem = Math.max(0, Number(d.amount || 0) - Number(d.paid_amount || 0));
+        if (rem <= 0) continue;
+        if (d.type === 'debt') {
+          totHutang += rem;
+          reply += `• [Hutang] ${d.party_name}: *${formatRupiahText(rem)}*\n`;
+        } else {
+          totPiutang += rem;
+          reply += `• [Piutang] ${d.party_name}: *${formatRupiahText(rem)}*\n`;
+        }
+      }
+      reply += `\n*Total Hutang:* ${formatRupiahText(totHutang)}\n`;
+      reply += `*Total Piutang:* ${formatRupiahText(totPiutang)}`;
+    }
+
+    return { status: 'success', reply };
+  }
+
+  // Command: Bantuan / Menu
+  if (['/bantuan', '/help', '/menu', 'bantuan', 'help', 'menu', 'panduan'].includes(lower)) {
     const reply =
       `💡 *PANDUAN CHAT BOT FINORA*\n\n` +
       `Awali pesan dengan kata *pengeluaran*, *pemasukan*, atau *transfer*:\n\n` +
@@ -107,8 +320,13 @@ async function processWhatsAppMessage(userId: number, userName: string, message:
       `3️⃣ *Transfer Antar Rekening:*\n` +
       `• _"transfer bri ke bca 500.000"_\n` +
       `• _"tf bca ke gopay 100rb"_\n\n` +
-      `4️⃣ *Cek Saldo:*\n` +
-      `• Ketik _"saldo"_`;
+      `4️⃣ *Shortcut Cek Data:*\n` +
+      `• _/ceksaldo_ — Total & rincian saldo per bank\n` +
+      `• _/cekpengeluaran_ — Rekap pengeluaran per bulan\n` +
+      `• _/cekpemasukan_ — Rekap pemasukan per bulan\n` +
+      `• _/ringkasan_ — Ringkasan arus kas bulan ini\n` +
+      `• _/cektagihan_ — Daftar tagihan rutin aktif\n` +
+      `• _/cekhutang_ — Sisa hutang & piutang`;
 
     return { status: 'success', reply };
   }
